@@ -1,6 +1,10 @@
 const DIR: []const u8 = "/sys/class/gpio";
 const EXPORT: []const u8 = "export";
 const DIRECTION: []const u8 = "direction";
+const uS_TO_SEC = 1000 * 1000 * 1000;
+const DAY = 86400;
+const second: std.Io.Duration = .fromSeconds(1);
+const half_second: std.Io.Duration = .fromMilliseconds(500);
 
 const PINS = [_]u16{
     517,
@@ -9,110 +13,102 @@ const PINS = [_]u16{
     531,
 };
 
-fn exportPin(comptime pin: u16) !void {
+fn exportPin(comptime pin: u16, io: std.Io) !void {
     log.debug("export pin {}", .{pin});
-    var dir = try std.fs.openDirAbsolute(DIR, .{});
-    defer dir.close();
-    var file = dir.openFile(EXPORT, .{ .mode = .write_only }) catch |err| {
+    var dir = try std.Io.Dir.openDirAbsolute(io, DIR, .{});
+    defer dir.close(io);
+    var file = dir.openFile(io, EXPORT, .{ .mode = .write_only }) catch |err| {
         log.err("unable to open export `{s}` `{s}`", .{ DIR, EXPORT });
         return err;
     };
-    defer file.close();
+    defer file.close(io);
     const pinname = std.fmt.comptimePrint("{}", .{pin});
-    file.writeAll(pinname) catch |err| switch (err) {
+    var writer = file.writer(io, &.{});
+    writer.interface.writeAll(pinname) catch switch (writer.err.?) {
         error.DeviceBusy => {
             // The internet seems to think this is the error when it's already
             // exported... let's see if it's right.
         },
-        else => return err,
+        else => return writer.err.?,
     };
 
     const pin_dir = std.fmt.comptimePrint("gpio{}", .{pin});
-    var direction_dir = dir.openDir(pin_dir, .{}) catch |err| {
+    var direction_dir = dir.openDir(io, pin_dir, .{}) catch |err| {
         log.err("unable to open pindir `{s}` `{s}`", .{ DIR, pin_dir });
         return err;
     };
-    defer direction_dir.close();
-    var direction_file = try direction_dir.openFile(DIRECTION, .{ .mode = .read_write });
-    defer direction_file.close();
+    defer direction_dir.close(io);
+    var direction_file = try direction_dir.openFile(io, DIRECTION, .{ .mode = .read_write });
+    defer direction_file.close(io);
     var buf: [4]u8 = undefined;
-    const c = try direction_file.read(&buf);
-    if (c >= 3 and !std.mem.eql(u8, buf[0..3], "out")) {
-        try direction_file.writeAll("out");
+    var r = direction_file.reader(io, &buf);
+    var w = direction_file.writer(io, &.{});
+    try r.interface.fill(3);
+    if (!std.mem.eql(u8, buf[0..3], "out")) {
+        try w.interface.writeAll("out");
     }
 }
 
-const PinLevel = enum {
-    low,
-    high,
+const PinLevel = enum(u8) {
+    low = '0',
+    high = '1',
 };
 
-fn pinSet(comptime pin: u16, comptime level: PinLevel) !void {
-    var dir = try std.fs.openDirAbsolute(DIR, .{});
-    defer dir.close();
+fn pinSet(comptime pin: u16, comptime level: PinLevel, io: std.Io) !void {
+    var dir = try std.Io.Dir.openDirAbsolute(io, DIR, .{});
+    defer dir.close(io);
     const pinvalue = std.fmt.comptimePrint("gpio{}/value", .{pin});
-    var value = try dir.openFile(pinvalue, .{ .mode = .read_write });
-    defer value.close();
-    try value.writeAll(if (level == .high) "1" else "0");
+    var file = try dir.openFile(io, pinvalue, .{ .mode = .read_write });
+    defer file.close(io);
+    var w = file.writer(io, &.{});
+
+    try w.interface.writeByte(@intFromEnum(level));
 }
 
-fn pinGet(comptime pin: u16) !PinLevel {
-    var dir = try std.fs.openDirAbsolute(DIR, .{});
-    defer dir.close();
+fn pinGet(comptime pin: u16, io: std.Io) !PinLevel {
+    var dir = try std.Io.Dir.openDirAbsolute(io, DIR, .{});
+    defer dir.close(io);
     const pinvalue = std.fmt.comptimePrint("gpio{}/value", .{pin});
-    var value = try dir.openFile(pinvalue, .{ .mode = .read_only });
-    defer value.close();
+    var file = try dir.openFile(io, pinvalue, .{ .mode = .read_only });
+    defer file.close(io);
     var buf: [2]u8 = undefined;
-    const c = try value.read(&buf);
-    return if (c > 0 and buf[0] == '1') .high else .low;
+    var r = file.reader(io, &buf);
+    return try r.interface.takeEnum(PinLevel, .native);
 }
 
 /// Returns the value the pin was set to
-fn pinToggle(comptime pin: u16) !PinLevel {
-    switch (try pinGet(pin)) {
+fn pinToggle(comptime pin: u16, io: std.Io) !PinLevel {
+    switch (try pinGet(pin, io)) {
         .high => {
-            try pinLow(pin);
+            try pinLow(pin, io);
             return .low;
         },
         .low => {
-            try pinHigh(pin);
+            try pinHigh(pin, io);
             return .high;
         },
     }
 }
 
-fn pinLow(comptime pin: u16) !void {
-    try pinSet(pin, .low);
+fn pinLow(comptime pin: u16, io: std.Io) !void {
+    try pinSet(pin, .low, io);
 }
 
-fn pinHigh(comptime pin: u16) !void {
-    try pinSet(pin, .high);
+fn pinHigh(comptime pin: u16, io: std.Io) !void {
+    try pinSet(pin, .high, io);
 }
 
-fn init() !void {
-    inline for (PINS) |pin| {
-        try exportPin(pin);
-    }
-}
-
-fn rave(comptime count: u8) !void {
+fn rave(comptime count: u8, io: std.Io) !void {
     log.err("time to RAVE", .{});
     for (0..count) |_| {
-        std.time.sleep(500 * 1000 * 1000);
-        inline for (PINS) |pin| try pinHigh(pin);
-        std.time.sleep(500 * 1000 * 1000);
-        inline for (PINS) |pin| try pinLow(pin);
+        io.sleep(half_second, .real) catch unreachable;
+        inline for (PINS) |pin| try pinHigh(pin, io);
+        io.sleep(half_second, .real) catch unreachable;
+        inline for (PINS) |pin| try pinLow(pin, io);
     }
 }
 
-const uS_TO_SEC = 1000 * 1000 * 1000;
-const DAY = 86400;
-
-fn sleepSeconds(s: u64) void {
-    std.time.sleep(s * uS_TO_SEC);
-}
-
-fn timeModeCore(current_time: i64, on_time: u32, off_time: u32) !u64 {
+fn timeModeCore(current_time: i64, on_time: u32, off_time: u32) !std.Io.Duration {
     var sleep: i64 = DAY;
     if (current_time == off_time) {
         inline for (PINS) |pin| try pinLow(pin);
@@ -123,22 +119,27 @@ fn timeModeCore(current_time: i64, on_time: u32, off_time: u32) !u64 {
     } else {
         return 30;
     }
-    return @abs(@mod(sleep, DAY));
+    return .fromSeconds(@abs(@mod(sleep, DAY)));
 }
 
-fn timeMode(on: u32, off: u32, offset: i32) !void {
+fn timeMode(on: u32, off: u32, offset: i32, io: std.Io) !void {
     const mask: i64 = ~@as(i64, 3);
+    _ = on;
+    _ = off;
+    _ = offset;
+    _ = io;
+    _ = mask;
 
     while (true) {
-        const instant = std.time.timestamp();
-        const cal_time = @mod(instant + offset, DAY) & mask;
-        log.debug("current time {} mod DAY {}", .{ instant + offset, cal_time });
-        const sleep_for = try timeModeCore(cal_time, on, off);
-        sleepSeconds(sleep_for);
+        @panic("unreachable");
+        //const cal_time = @mod(instant + offset, DAY) & mask;
+        //log.debug("current time {} mod DAY {}", .{ instant + offset, cal_time });
+        //const sleep_for = try timeModeCore(cal_time, on, off);
+        //io.sleep(second, .real);
     }
 }
 
-fn oneShot(m: Mode, argv: *std.process.ArgIterator) !void {
+fn oneShot(m: Mode, argv: *std.process.Args.Iterator, io: std.Io) !void {
     var targets: [PINS.len]?u16 = @splat(null);
     var count: usize = 0;
     while (argv.next()) |target| {
@@ -152,9 +153,9 @@ fn oneShot(m: Mode, argv: *std.process.ArgIterator) !void {
             inline for (PINS, 0..) |pin, j| {
                 if (j == target) {
                     switch (m) {
-                        .toggle => _ = try pinToggle(pin),
-                        .high => _ = try pinHigh(pin),
-                        .low => _ = try pinLow(pin),
+                        .toggle => _ = try pinToggle(pin, io),
+                        .high => _ = try pinHigh(pin, io),
+                        .low => _ = try pinLow(pin, io),
                         else => unreachable,
                     }
                     break;
@@ -186,15 +187,15 @@ fn parseTime(raw_time: []const u8) !i32 {
     return (hour * 60 + min) * 60;
 }
 
-pub fn main() !void {
-    try init();
+pub fn main(init: std.process.Init) !void {
+    inline for (PINS) |pin| try exportPin(pin, init.io);
 
     var on_time: u32 = 27600; // 07:40
     var off_time: u32 = 2400; // 00:40
     var offset: i32 = -25200; // -0700
 
     var mode: Mode = .nos;
-    var argv = std.process.args();
+    var argv = init.minimal.args.iterate();
     const arg0 = argv.next();
     _ = arg0;
     while (argv.next()) |arg| {
@@ -202,7 +203,7 @@ pub fn main() !void {
             mode = m;
             switch (m) {
                 .toggle, .high, .low => {
-                    try oneShot(mode, &argv);
+                    try oneShot(mode, &argv, init.io);
                 },
                 else => {},
             }
@@ -221,8 +222,8 @@ pub fn main() !void {
     }
 
     switch (mode) {
-        .nos, .rave => try rave(10),
-        .time => try timeMode(on_time, off_time, offset),
+        .nos, .rave => try rave(10, init.io),
+        .time => try timeMode(on_time, off_time, offset, init.io),
         .toggle, .high, .low => {},
     }
 }
