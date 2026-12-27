@@ -62,7 +62,7 @@ fn pinSet(comptime pin: u16, comptime level: PinLevel, io: std.Io) !void {
     defer file.close(io);
     var w = file.writer(io, &.{});
 
-    try w.interface.writeByte(@intFromEnum(level));
+    try w.interface.writeByte(@backingInt(level));
 }
 
 fn pinGet(comptime pin: u16, io: std.Io) !PinLevel {
